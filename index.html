@@ -102,10 +102,20 @@ aside{position:fixed;left:0;right:0;bottom:0;z-index:9;background:#fff;border:0;
 .content{padding:16px 12px}#search{width:100%;order:3}
 }
 @media(max-width:520px){.stats b{font-size:17px}.stats .card{min-height:130px}.donut{flex-direction:column}.donut ul{width:100%}.col-note{display:none}#addTop{display:none}}
+#login{position:fixed;inset:0;z-index:35;background:#f6f7f9;display:grid;place-items:center;padding:16px}
+#login[hidden]{display:none}#login form{width:min(380px,100%)}#login input{font-size:16px}
+#logout{margin-top:24px;font-size:13px}@media(max-width:860px){#logout{display:none}}
 </style>
 </head>
 <body>
-<div class="shell">
+<div id="login"><form class="card" id="loginForm">
+  <h2>💰 Sổ Chi Tiêu</h2>
+  <label for="email">Email</label><input id="email" type="email" autocomplete="username" required>
+  <label for="pass">Mật khẩu</label><input id="pass" type="password" autocomplete="current-password" required>
+  <div class="err" id="loginErr" role="alert"></div>
+  <button class="primary" style="width:100%">Đăng nhập</button>
+</form></div>
+<div class="shell" inert>
 <aside>
   <p class="brand">💰 Sổ Chi Tiêu</p>
   <nav role="tablist">
@@ -113,6 +123,7 @@ aside{position:fixed;left:0;right:0;bottom:0;z-index:9;background:#fff;border:0;
     <button data-tab="list" aria-selected="false">⇆ Giao dịch</button>
     <button data-tab="sum" aria-selected="false">📊 Tổng hợp</button>
   </nav>
+  <button id="logout" data-logout>Đăng xuất</button>
 </aside>
 <div class="content">
 <header class="top">
@@ -146,9 +157,10 @@ aside{position:fixed;left:0;right:0;bottom:0;z-index:9;background:#fff;border:0;
     <div id="rows"></div>
   </div>
   <div class="card"><h2>Dữ liệu</h2>
-    <p style="color:var(--mute);font-size:13px;margin-bottom:10px">Bạn nên sao lưu định kỳ để phòng khi xoá nhầm.</p>
+    <p style="color:var(--mute);font-size:13px;margin-bottom:10px">Dữ liệu được đồng bộ trên cloud. Bạn vẫn nên sao lưu định kỳ phòng khi xoá nhầm.</p>
     <div class="tools">
       <button id="bk">Sao lưu (JSON)</button><button id="rs">Khôi phục</button><button id="csv">Xuất CSV</button>
+      <button data-logout>Đăng xuất</button>
       <input type="file" id="file" accept=".json,application/json" hidden>
     </div>
   </div>
@@ -197,6 +209,7 @@ aside{position:fixed;left:0;right:0;bottom:0;z-index:9;background:#fff;border:0;
 <div id="toasts" aria-live="polite"></div>
 <div id="tip"></div>
 
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.121.0/dist/umd/supabase.js" integrity="sha384-8iyj9fdzaHyaEbnrpV+/XO7DfQDpyCLUCXjvf8ZUSCdo2V6Tl2aFEkgp+PKsaN+p" crossorigin="anonymous"></script>
 <script>
 const CATS={
  out:{food:['🍜','Ăn uống'],shop:['🛍️','Mua sắm'],move:['🛵','Đi lại'],home:['🏠','Nhà ở'],bill:['💡','Hoá đơn'],edu:['📚','Học tập'],fun:['🎮','Giải trí'],health:['💊','Sức khoẻ'],saving:['🌱','Đầu tư'],xout:['📦','Chi khác']},
@@ -213,45 +226,86 @@ const vn=s=>s.split('-').reverse().join('/');
 const fold=s=>s.normalize('NFD').replace(/[\u0300-\u036f]/g,'').replace(/đ/gi,'d').toLowerCase();
 const valid=t=>t&&typeof t.id==='string'&&CATS[t.type]&&Object.hasOwn(CATS[t.type],t.cat)&&Number.isSafeInteger(t.amount)&&t.amount>0&&/^\d{4}-\d{2}-\d{2}$/.test(t.date)&&typeof t.note==='string';
 let tx=[],group='week',type='out';
-let col=null,ready=false;
-function readLocal(){try{const s=JSON.parse(localStorage.getItem(KEY));return Array.isArray(s)?s.filter(valid):[]}catch(e){return[]}}
-function writeLocal(){try{localStorage.setItem(KEY,JSON.stringify(tx));return true}catch(e){return false}}
+const SB_URL='https://iolmdncaplietsknkqre.supabase.co';
+const SB_KEY='sb_publishable_TRhz5sONWqSKbhRBpGbJ9g_qAba1TOA'; // publishable key, dữ liệu được bảo vệ bằng Row Level Security
+const sb=window.supabase&&window.supabase.createClient(SB_URL,SB_KEY);
+let ready=false,uid=null,version=0;
 const status=m=>$('#status').textContent=m;
-function useLocal(msg){tx=readLocal();ready=true;status(msg);if(navigator.storage&&navigator.storage.persist)navigator.storage.persist().catch(()=>{});render()}
+const items=()=>sb.from('items');
+async function upsert(rows,opts){
+  if(!uid)throw new Error('signed-out');
+  version++;
+  const{error}=await items().upsert(rows,{onConflict:'user_id,id',...opts});
+  version++;
+  if(error)throw error;
+}
+async function erase(id){
+  version++;
+  const{error}=await items().delete().eq('id',id);
+  version++;
+  if(error)throw error;
+}
+const txRow=t=>({id:t.id,kind:'tx',data:t});
 async function put(list){
-  if(col){for(const t of list){await col.doc(t.id).set(t)}}
-  const ids=new Set(list.map(t=>t.id));tx=tx.filter(t=>!ids.has(t.id)).concat(list);
-  if(!col&&!writeLocal()){tx=tx.filter(t=>!ids.has(t.id));throw new Error('storage')}
-  render();
+  if(!list.length)return;
+  await upsert(list.map(txRow));
+  const ids=new Set(list.map(t=>t.id));tx=tx.filter(t=>!ids.has(t.id)).concat(list);render();
 }
-async function remove(t){
-  if(col)await col.doc(t.id).delete();
-  const old=tx;tx=tx.filter(x=>x.id!==t.id);
-  if(!col&&!writeLocal()){tx=old;throw new Error('storage')}
-  render();
+async function remove(t){await erase(t.id);tx=tx.filter(x=>x.id!==t.id);render()}
+const fail=()=>toast('⚠️ Chưa lưu được thay đổi. Kiểm tra mạng rồi thử lại.');
+// Đẩy dữ liệu cũ đang nằm trong máy này lên cloud, chỉ xoá bản cũ khi đẩy thành công
+async function migrate(){
+  let oldTx=[],extra=null;
+  try{const a=JSON.parse(localStorage.getItem(KEY));if(Array.isArray(a))oldTx=a.filter(valid)}catch(e){}
+  try{extra=JSON.parse(localStorage.getItem(KEY+'-extra'))}catch(e){}
+  const rows=oldTx.map(txRow);
+  if(extra){(extra.bills||[]).filter(okBill).forEach(b=>rows.push({id:'bill-'+b.id,kind:'bill',data:b}));
+    if(okGoal(extra.goal))rows.push({id:'goal',kind:'goal',data:extra.goal})}
+  if(!rows.length)return;
+  await upsert(rows,{ignoreDuplicates:true});
+  localStorage.removeItem(KEY);localStorage.removeItem(KEY+'-extra');
 }
-const fail=()=>toast('⚠️ Chưa lưu được thay đổi. Hãy thử lại.');
-async function migrate(cloud){
-  const local=readLocal();if(!local.length)return;
-  const have=new Set(cloud.map(t=>t.id));
-  try{for(const t of local){if(!have.has(t.id))await col.doc(t.id).set(t)}localStorage.removeItem(KEY)}catch(e){fail()}
+async function load(){
+  if(!uid)return;
+  const seen=version,user=uid,rows=[];
+  for(let from=0;;from+=1000){
+    const{data,error}=await items().select('id,kind,data').order('id').range(from,from+999);
+    if(error)throw error;
+    rows.push(...data);if(data.length<1000)break;
+  }
+  if(user!==uid||seen!==version)return;
+  const of=k=>rows.filter(r=>r.kind===k).map(r=>r.data);
+  tx=of('tx').filter(valid);bills=of('bill').filter(okBill);goal=of('goal').find(okGoal)||null;
+  ready=true;status('☁️ Đã đồng bộ');render();
 }
-async function init(){
-  if(!window.claude)return useLocal('💾 Dữ liệu được lưu trên trình duyệt này');
-  const unsaved='⚠️ Chưa kết nối được bộ nhớ cloud, dữ liệu chỉ lưu tạm trên trình duyệt này';
-  try{
-    const db=await window.claude.use('db'),user=await window.claude.use('user'),uid=user&&await user.id();
-    if(!db||!uid)return useLocal(unsaved);
-    col=db.collection('data/users/'+uid);
-    let migrated=false;
-    const timer=setTimeout(()=>status('⚠️ Chưa tải được dữ liệu, đang thử lại…'),10000);
-    col.onSnapshot(snap=>{
-      const cloud=snap.docs.map(d=>({...d.data()})).filter(valid);
-      if(snap.metadata.fromCache&&!cloud.length)return;
-      tx=cloud;ready=true;render();
-      if(!snap.metadata.fromCache){clearTimeout(timer);status('☁️ Đã đồng bộ, dữ liệu được lưu trên cloud');if(!migrated){migrated=true;migrate(cloud)}}
-    },()=>{clearTimeout(timer);ready=false;status('⚠️ Mất kết nối tới dữ liệu. Hãy tải lại trang.')});
-  }catch(e){col=null;useLocal(unsaved)}
+async function refresh(){
+  try{await load()}catch(e){status('⚠️ Chưa tải được dữ liệu. Kiểm tra mạng, hệ thống sẽ tự thử lại.')}
+}
+async function session(user){
+  const next=user?user.id:null;
+  if(next===uid)return;
+  uid=next;ready=false;tx=[];goal=null;bills=[];render();
+  $('#login').hidden=!!uid;$('.shell').inert=!uid;$('#fab').hidden=!uid;
+  if(!uid){$$('dialog[open]').forEach(d=>d.close());return}
+  status('Đang tải dữ liệu…');
+  try{await migrate()}catch(e){toast('⚠️ Chưa đẩy được dữ liệu cũ lên cloud. Dữ liệu vẫn còn trên máy này.')}
+  await refresh();
+}
+function init(){
+  $('#fab').hidden=true;
+  if(!sb){$('#loginErr').textContent='Không tải được thư viện kết nối. Kiểm tra mạng rồi tải lại trang.';return}
+  sb.auth.onAuthStateChange((_,s)=>setTimeout(()=>session(s&&s.user),0));
+  $('#loginForm').onsubmit=async e=>{e.preventDefault();
+    const btn=$('#loginForm button');btn.disabled=true;$('#loginErr').textContent='';
+    const{error}=await sb.auth.signInWithPassword({email:$('#email').value.trim(),password:$('#pass').value});
+    btn.disabled=false;
+    if(error)$('#loginErr').textContent=error.status===400?'Email hoặc mật khẩu không đúng.':'Chưa đăng nhập được: '+error.message;
+    else $('#pass').value='';
+  };
+  $$('[data-logout]').forEach(b=>b.onclick=()=>sb.auth.signOut({scope:'local'}));
+  document.addEventListener('visibilitychange',()=>{if(!document.hidden)refresh()});
+  addEventListener('online',refresh);
+  setInterval(()=>{if(!document.hidden)refresh()},30000);
 }
 const sorted=a=>[...a].sort((x,y)=>y.date.localeCompare(x.date));
 const total=(a,t)=>a.reduce((s,x)=>s+(x.type===t?x.amount:0),0);
@@ -298,8 +352,6 @@ const okMoney=n=>Number.isSafeInteger(n)&&n>0;
 const okGoal=g=>g&&typeof g.name==='string'&&okMoney(g.need)&&Number.isSafeInteger(g.have)&&g.have>=0;
 const okBill=b=>b&&typeof b.id==='string'&&typeof b.name==='string'&&okMoney(b.amount)&&b.day>=1&&b.day<=31&&Number.isInteger(b.day);
 let goal=null,bills=[];
-try{const x=JSON.parse(localStorage.getItem(XKEY));if(x){if(okGoal(x.goal))goal=x.goal;bills=(x.bills||[]).filter(okBill)}}catch(e){}
-function saveExtra(){try{localStorage.setItem(XKEY,JSON.stringify({goal,bills}))}catch(e){toast('⚠️ Trình duyệt không cho lưu')}}
 function nextDue(day){const now=new Date();now.setHours(0,0,0,0);
   const at=k=>{const last=new Date(now.getFullYear(),now.getMonth()+k+1,0).getDate();return new Date(now.getFullYear(),now.getMonth()+k,Math.min(day,last))};
   return at(0)>=now?at(0):at(1)}
@@ -365,12 +417,7 @@ document.addEventListener('click',async e=>{const b=e.target.closest('[data-del]
 $$('[data-tab]').forEach(b=>b.onclick=()=>{$$('[data-tab]').forEach(x=>{x.setAttribute('aria-selected',x===b);$('#'+x.dataset.tab).hidden=x!==b});render()});
 $$('[data-g]').forEach(b=>b.onclick=()=>{group=b.dataset.g;$$('[data-g]').forEach(x=>x.setAttribute('aria-pressed',x===b));render()});
 ['q','fType','fCat','fMonth','month','kind'].forEach(id=>$('#'+id).addEventListener('input',render));
-async function download(name,text,mime){
-  if(window.claude){
-    try{const d=await window.claude.use('downloads');if(!d){toast('⚠️ Chế độ xem này không hỗ trợ tải file');return}
-      await d.save({filename:name,data:text})}
-    catch(e){if(e.code!=='declined')toast('⚠️ Chưa tải được file, hãy thử lại')}
-    return}
+function download(name,text,mime){
   const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([text],{type:mime}));a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000)}
 $('#bk').onclick=()=>download('so-chi-tieu-'+iso(new Date())+'.json',JSON.stringify({tx,goal,bills},null,1),'application/json');
 $('#csv').onclick=()=>{const cell=v=>{v=String(v);if(/^[=+\-@]/.test(v))v="'"+v;return'"'+v.replace(/"/g,'""')+'"'};
@@ -381,7 +428,11 @@ $('#file').onchange=async e=>{const f=e.target.files[0];if(!f)return;
   try{const data=JSON.parse(await f.text()),a=Array.isArray(data)?data:data.tx;if(!Array.isArray(a))throw 0;
     const ids=new Set(tx.map(t=>t.id)),add=a.filter(t=>valid(t)&&!ids.has(t.id)&&ids.add(t.id));
     await put(add);
-    if(!Array.isArray(data)){if(!goal&&okGoal(data.goal))goal=data.goal;const have=new Set(bills.map(b=>b.id));bills.push(...(data.bills||[]).filter(b=>okBill(b)&&!have.has(b.id)));saveExtra();render()}
+    if(!Array.isArray(data)){
+      if(!goal&&okGoal(data.goal)){await upsert([{id:'goal',kind:'goal',data:data.goal}]);goal=data.goal}
+      const have=new Set(bills.map(b=>b.id)),more=(data.bills||[]).filter(b=>okBill(b)&&!have.has(b.id));
+      if(more.length){await upsert(more.map(b=>({id:'bill-'+b.id,kind:'bill',data:b})));bills.push(...more)}
+      render()}
     toast(`✅ Đã khôi phục ${add.length} giao dịch`)}
   catch(err){toast('⚠️ Không khôi phục được. Hãy kiểm tra file sao lưu.')}
   e.target.value=''};
@@ -399,16 +450,18 @@ $$('.money').forEach(i=>i.oninput=()=>{const d=i.value.replace(/\D/g,'').slice(0
 const num=id=>Number($(id).value.replace(/\D/g,''));
 $$('[data-close]').forEach(b=>b.onclick=()=>b.closest('dialog').close());
 $('#addBill').onclick=()=>{$('#billForm').reset();$('#billDlg').showModal()};
-$('#goalForm').onsubmit=e=>{const g={name:$('#gName').value.trim(),need:num('#gNeed'),have:num('#gHave')};
+$('#goalForm').onsubmit=async e=>{const g={name:$('#gName').value.trim(),need:num('#gNeed'),have:num('#gHave')};
   if(!g.name||!okGoal(g)){e.preventDefault();return toast('⚠️ Nhập tên và số tiền cần có')}
-  goal=g;saveExtra();render();toast('✅ Đã lưu mục tiêu')};
-$('#billForm').onsubmit=e=>{const b={id:Date.now().toString(36),name:$('#bName').value.trim(),amount:num('#bAmount'),day:Number($('#bDay').value)};
+  try{await upsert([{id:'goal',kind:'goal',data:g}]);goal=g;render();toast('✅ Đã lưu mục tiêu')}catch(err){fail()}};
+$('#billForm').onsubmit=async e=>{const b={id:Date.now().toString(36),name:$('#bName').value.trim(),amount:num('#bAmount'),day:Number($('#bDay').value)};
   if(!b.name||!okBill(b)){e.preventDefault();return toast('⚠️ Kiểm tra lại tên, số tiền và ngày (1–31)')}
-  bills.push(b);saveExtra();render();toast('✅ Đã thêm hoá đơn')};
-document.addEventListener('click',e=>{
+  try{await upsert([{id:'bill-'+b.id,kind:'bill',data:b}]);bills.push(b);render();toast('✅ Đã thêm hoá đơn')}catch(err){fail()}};
+document.addEventListener('click',async e=>{
   if(e.target.closest('[data-goal]')){$('#goalForm').reset();if(goal){$('#gName').value=goal.name;$('#gNeed').value=goal.need.toLocaleString('vi-VN');$('#gHave').value=goal.have.toLocaleString('vi-VN')}$('#goalDlg').showModal()}
   const d=e.target.closest('[data-bill]');if(!d)return;const b=bills.find(x=>x.id===d.dataset.bill);if(!b)return;
-  bills=bills.filter(x=>x!==b);saveExtra();render();toast('🗑️ Đã xoá hoá đơn','Hoàn tác',()=>{bills.push(b);saveExtra();render()})});
+  try{await erase('bill-'+b.id)}catch(err){return fail()}
+  bills=bills.filter(x=>x!==b);render();
+  toast('🗑️ Đã xoá hoá đơn','Hoàn tác',async()=>{try{await upsert([{id:'bill-'+b.id,kind:'bill',data:b}]);bills.push(b);render()}catch(err){fail()}})});
 $('#today').textContent=new Date().toLocaleDateString('vi-VN',{weekday:'long',day:'2-digit',month:'2-digit',year:'numeric'});
 $('#month').value=iso(new Date()).slice(0,7);render();init();
 </script>
