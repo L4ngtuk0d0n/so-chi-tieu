@@ -279,7 +279,7 @@ async function load(){
   ready=true;status('☁️ Đã đồng bộ');render();
 }
 async function refresh(){
-  try{await load()}catch(e){status('⚠️ Chưa tải được dữ liệu. Kiểm tra mạng, hệ thống sẽ tự thử lại.')}
+  try{await load()}catch(e){status('⚠️ Chưa tải được dữ liệu, sẽ tự thử lại. Lỗi: '+[e.code,e.message].filter(Boolean).join(' – '))}
 }
 async function session(user){
   const next=user?user.id:null;
